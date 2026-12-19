@@ -17,3 +17,19 @@ inc.tex
 .stack-work
 *.fig.bak
 test.fig
+
+# Lean and Lake proof build products
+lean/.lake/
+.tmp/*
+!.tmp/keep
+
+# Secrets — never commit
+.env
+
+# Python script environments and bytecode
+.venv/
+__pycache__/
+*.py[cod]
+
+# RunPod local tooling and secret pod state
+.runpod/
