@@ -33,3 +33,7 @@ __pycache__/
 
 # RunPod local tooling and secret pod state
 .runpod/
+
+# Local tooling caches
+__pycache__/
+*.py[cod]

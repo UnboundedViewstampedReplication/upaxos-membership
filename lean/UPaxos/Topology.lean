@@ -1,6 +1,9 @@
 import UPaxos.Synod
 
-/-- Turner's three quorum overlaps. There is no phase-I/phase-I condition. -/
+/-- The three quorum overlaps. There is no phase-I/phase-I condition.
+Paper: paxos-reconf.tex §2.2 "Per-phase quorums" (\label{per-phase-quorums},
+line 816) and the weights appendix (line 1471): same-era and adjacent-era
+frowns QI_e ⌢ QII_e ⌢ QII_{e+1}. -/
 structure Topology (A : Type) where
   QI : Nat → QSys A
   QII : Nat → QSys A
@@ -11,7 +14,7 @@ namespace Topology
 
 variable {A : Type} (T : Topology A)
 
-/-- The ballot/instance epoch constraints which Turner uses to reduce each
+/-- The ballot/instance epoch constraints used to reduce each
 instance to Synod. The instance era is already chosen in the second premise. -/
 structure Epochs (B : Type) where
   ballot : B → Nat

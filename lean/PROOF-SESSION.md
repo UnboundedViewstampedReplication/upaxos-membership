@@ -8,7 +8,7 @@ choices.
 | Attempt | Result | Reason |
 | --- | --- | --- |
 | 1. Minimal Synod rewrite | Rejected | It claimed well-foundedness supplies transitivity, then replaced a transitive step with totality. The generated file failed Lean. |
-| 2. Quorum-defined choice | Revised | The first version compiled but added “a quorum of votes implies proposed” as an invariant. A later semantic audit also found that comparing ballot-attached values was weaker than Lamport’s `ChosenIn(v,b)`. The retained `Votes.agreement` carries values in votes, proves equality of those values, and uses Turner’s induction plus the one-value-per-ballot rule. |
+| 2. Quorum-defined choice | Revised | The first version compiled but added “a quorum of votes implies proposed” as an invariant. A later semantic audit also found that comparing ballot-attached values was weaker than Lamport’s `ChosenIn(v,b)`. The retained `Votes.agreement` carries values in votes, proves equality of those values, and uses the Synod induction plus the one-value-per-ballot rule. |
 | 3. Acceptor compaction | Rejected | It called the used `current_safe` helper unused, emitted malformed Lean, and eventually contradicted the kernel-checked preservation argument by confusing report and vote ballots. |
 | 4. Three-frown reduction | Revised | It initially called the epoch premises circular, then recognised that `chosen_topology` is an explicit protocol invariant. The retained proof uses only the same/adjacent read/write overlaps. |
 | 5. Finite maximum reports | Rejected | It invented an inconsistent report structure and left `sorry`. The retained S4 uses the greatest-report witness supplied by finite quorum replies directly. |
@@ -25,7 +25,7 @@ its premises explicitly, and ask for an explanation before requesting code. On
 that pattern Leanstral correctly explained why a local greatest-report witness
 removes Isabelle’s global `proposed_finite` premise. Its architecture review also
 prompted two useful editorial changes: naming quorum-defined choice distinctly,
-and separating Turner’s choice-epoch bound from the quorum certificate.
+and separating the choice-epoch bound from the quorum certificate.
 
 A source review found a real circularity in the first suffix-promise wrapper:
 its `core` premise already contained the epoch bound it claimed to derive. The
@@ -85,9 +85,9 @@ attached to ballots, not equality of the values named by `ChosenIn(v,b)`. The
 current vote-carrying model fixes that. `Votes.agreement` takes two quorums
 whose votes carry `v` and `w`, and concludes `v = w`. Its axiom audit is empty.
 
-The same audit removed an equivalence premise between Turner’s success-message
+The same audit removed an equivalence premise between the Isabelle success-message
 predicate and Lamport’s quorum choice. The reconfiguration theorem now uses the
-quorum certificate directly and takes `ChoiceTopology`, Turner’s epoch side
+quorum certificate directly and takes `ChoiceTopology`, the Isabelle epoch side
 condition for recognising a phase-II choice. This is an explicit premise, not a
 claim that the three overlaps imply the numeric epoch bound.
 
