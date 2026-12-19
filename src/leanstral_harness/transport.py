@@ -16,13 +16,44 @@ from urllib.request import Request, urlopen
 DEFAULT_MODEL = "mistralai/Leanstral-1.5-119B-A6B"
 USER_AGENT = "leanstral-harness/1"
 
+# RunPod proxy origin timeouts (Cloudflare 52x) mean the generation is still
+# running behind the proxy; the same request is worth retrying.
+RETRYABLE_HTTP_STATUSES = frozenset({522, 524, 528})
+
+# The Leanstral model card trains the model against exactly this function tool;
+# proof prompts only converge when it is attached so the model executes Lean
+# instead of imagining compiler output.
+LEAN_RUN_CODE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "lean_run_code",
+        "description": "Run or compile an independent Lean code snippet or file and return the result or error message.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Lean code snippet to run or compile. Either this or file_path must be provided.",
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": "Path to the Lean file to run or compile. Either this or file_path must be provided.",
+                },
+            },
+        },
+    },
+}
+
 
 class TransportError(RuntimeError):
     """A sanitized transport failure; endpoint and credentials are never included."""
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(self, message: str, *, status: int | None = None, retryable: bool | None = None) -> None:
         super().__init__(message)
         self.status = status
+        if retryable is None:
+            retryable = status in RETRYABLE_HTTP_STATUSES
+        self.retryable = retryable
 
 
 class InfrastructureError(RuntimeError):
@@ -72,6 +103,7 @@ class ChatResult:
     usage: dict[str, Any]
     finish_reason: str | None
     latency_seconds: float
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +113,7 @@ class ChatResult:
             "usage": self.usage,
             "finish_reason": self.finish_reason,
             "latency_seconds": self.latency_seconds,
+            "tool_calls": self.tool_calls,
         }
 
 
@@ -160,12 +193,15 @@ class HttpTransport:
     def chat(
         self, messages: list[dict[str, Any]], *, model: str, max_tokens: int,
         temperature: float = 1.0, reasoning_effort: str = "high",
+        tools: list[dict[str, Any]] | None = None,
     ) -> ChatResult:
         sent = deepcopy(messages)
         payload: dict[str, Any] = {
             "model": model, "messages": sent, "max_tokens": max_tokens,
             "temperature": temperature, "reasoning_effort": reasoning_effort,
         }
+        if tools:
+            payload["tools"] = deepcopy(tools)
         value, latency = self._post("/v1/chat/completions", payload)
         choices = value.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -174,8 +210,13 @@ class HttpTransport:
         message = choice.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         reasoning = message.get("reasoning") if isinstance(message, dict) else None
+        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if not isinstance(tool_calls, list):
+            tool_calls = []
         if not isinstance(content, str) and not (isinstance(reasoning, str) and reasoning.strip()):
-            raise TransportError("model endpoint returned no text content")
+            if not tool_calls:
+                raise TransportError("model endpoint returned no text content")
+            content = ""
         if not isinstance(content, str):
             content = ""
         usage = value.get("usage", {})
@@ -187,6 +228,7 @@ class HttpTransport:
             usage=usage if isinstance(usage, dict) else {},
             finish_reason=finish_reason if isinstance(finish_reason, str) else None,
             latency_seconds=latency,
+            tool_calls=[call for call in tool_calls if isinstance(call, dict)],
         )
 
 

@@ -78,6 +78,8 @@ class Attempt:
     candidate_index: int | None = None
     statement_fidelity: dict[str, Any] | None = None
     request_max_tokens: int | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_rounds: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.attempt_id, str) or not _SAFE_ID.fullmatch(self.attempt_id):
@@ -133,6 +135,8 @@ class Attempt:
             "candidate_index": self.candidate_index,
             "statement_fidelity": self.statement_fidelity,
             "request_max_tokens": self.request_max_tokens,
+            "tool_calls": self.tool_calls,
+            "tool_rounds": self.tool_rounds,
         }
 
     @classmethod
@@ -177,6 +181,8 @@ class Attempt:
             candidate_index=value.get("candidate_index"),
             statement_fidelity=value.get("statement_fidelity"),
             request_max_tokens=value.get("request_max_tokens"),
+            tool_calls=value.get("tool_calls"),
+            tool_rounds=value.get("tool_rounds"),
         )
 
     def to_markdown(self) -> str:

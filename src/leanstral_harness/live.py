@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 import json
 import math
+import subprocess
 import sys
 from pathlib import Path
 import time
@@ -20,7 +21,22 @@ from .persistence import Attempt, save_attempt
 from .router import Decision, Fidelity, assess_fidelity, infrastructure_decision, retry_instruction, route_candidate
 from .structural import StructuralResult, check_structure
 from .tasks import Task
-from .transport import DEFAULT_MODEL, ChatResult, Transport, TransportError, wait_for_models
+from .transport import DEFAULT_MODEL, LEAN_RUN_CODE_TOOL, ChatResult, Transport, TransportError, wait_for_models
+
+# Model-card recipe: the tool loop is bounded independently of the attempt
+# budgets; tool rounds execute Lean, they are not model responses.
+MAX_TOOL_ROUNDS = 16
+TOOL_TIMEOUT_SECONDS = 300.0
+TOOL_RESULT_CHAR_LIMIT = 8000
+# Proxy-safe tool-round generation: short rounds (card smoke-test style) so a
+# single generation cannot outlast the RunPod proxy origin timeout (HTTP 524).
+# The server only accepts reasoning_effort none|high for Mistral models, so
+# tool rounds run at "none" rather than the intended "medium".
+TOOL_ROUND_MAX_TOKENS = 8192
+TOOL_ROUND_REASONING_EFFORT = "none"
+# RunPod proxy 52x failures are retryable: same messages, short backoff.
+CHAT_RETRIES = 3
+CHAT_RETRY_BACKOFF_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -115,6 +131,160 @@ def _log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
+def _truncate_tool_text(text: str, limit: int = TOOL_RESULT_CHAR_LIMIT) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[lean_run_code result truncated, {len(text) - limit} characters dropped]"
+
+
+def _tool_arguments(call: dict[str, Any]) -> Any:
+    function = call.get("function")
+    raw = function.get("arguments") if isinstance(function, dict) else None
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+    return raw
+
+
+def _sanitize_tool_call(call: Any, tool_names: list[str]) -> tuple[dict[str, Any] | None, bool]:
+    """Return a protocol-valid tool call for the message history, plus whether
+    the original was malformed.
+
+    The model occasionally emits tool calls with raw parser tokens leaked into
+    the name/arguments fields; replaying those verbatim makes the server's
+    tool-call parser reject the whole follow-up request with HTTP 400.  The
+    sanitized form keeps the conversation valid; the raw call is still recorded
+    in the attempt trace.
+    """
+    if not isinstance(call, dict):
+        return {
+            "id": f"call_{uuid4().hex[:8]}",
+            "type": "function",
+            "function": {"name": tool_names[0] if tool_names else "lean_run_code", "arguments": "{}"},
+        }, True
+    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = function.get("name")
+    raw_arguments = function.get("arguments")
+    malformed = False
+    if name not in tool_names:
+        name = tool_names[0] if tool_names else name
+        malformed = True
+    if isinstance(raw_arguments, str):
+        try:
+            parsed = json.loads(raw_arguments)
+            if not isinstance(parsed, dict):
+                malformed = True
+                parsed = None
+        except json.JSONDecodeError:
+            malformed = True
+            parsed = None
+    else:
+        parsed = raw_arguments if isinstance(raw_arguments, dict) else None
+        if parsed is None:
+            malformed = True
+    arguments = raw_arguments if not malformed and isinstance(raw_arguments, str) else json.dumps(parsed or {})
+    call_id = call.get("id")
+    if isinstance(call_id, str):
+        call_id = "".join(ch for ch in call_id if ch.isalnum() or ch in "-_")[:64]
+    if not call_id:
+        call_id = f"call_{uuid4().hex[:8]}"
+        malformed = True
+    sanitized = {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+    return sanitized, malformed
+
+
+def run_lean_code(
+    arguments: Any,
+    project_root: str | Path,
+    file_stem: str,
+    *,
+    runner: Runner | None = None,
+    timeout: float = TOOL_TIMEOUT_SECONDS,
+) -> str:
+    """Execute ``lean_run_code`` locally: compile a snippet or an existing file.
+
+    The snippet is written to ``<project_root>/.tmp/leanstral-tool/<file_stem>.lean``
+    and compiled with ``lake env lean <file>`` from the project root, so the
+    model sees the same compiler the harness uses.  The result text is capped;
+    failures are returned to the model as text, never raised.
+    """
+    if isinstance(arguments, str):
+        return "lean_run_code error: arguments must be a JSON object with 'code' or 'file_path'"
+    if not isinstance(arguments, dict):
+        return "lean_run_code error: missing arguments"
+    code = arguments.get("code")
+    file_path = arguments.get("file_path")
+    root = Path(project_root).resolve()
+    invoke = runner or (lambda command, **kwargs: subprocess.run(command, **kwargs))
+    command: list[str]
+    if isinstance(code, str) and code.strip():
+        tool_dir = root / ".tmp" / "leanstral-tool"
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        target = tool_dir / f"{file_stem}.lean"
+        target.write_text(code, encoding="utf-8")
+        command = ["lake", "env", "lean", str(target)]
+    elif isinstance(file_path, str) and file_path.strip():
+        target = Path(file_path).expanduser()
+        if not target.is_absolute():
+            target = root / target
+        target = target.resolve()
+        if not target.is_file():
+            return f"lean_run_code error: file_path does not exist: {file_path}"
+        command = ["lake", "env", "lean", str(target)]
+    else:
+        return "lean_run_code error: provide either 'code' or 'file_path'"
+    try:
+        completed = invoke(
+            command, cwd=str(root), capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return _truncate_tool_text(
+            f"command: {' '.join(command)}\nlean_run_code error: timed out after {int(timeout)} seconds\n"
+        )
+    except OSError as exc:
+        return _truncate_tool_text(f"command: {' '.join(command)}\nlean_run_code error: {exc}\n")
+    stdout = completed.stdout if isinstance(completed.stdout, str) else ""
+    stderr = completed.stderr if isinstance(completed.stderr, str) else ""
+    body = ""
+    if stdout.strip():
+        body += stdout
+    if stderr.strip():
+        body += ("" if not body or body.endswith("\n") else "\n") + stderr
+    return _truncate_tool_text(f"command: {' '.join(command)}\n[exit status: {completed.returncode}]\n{body}")
+
+
+def _chat_with_retry(
+    transport: Transport,
+    messages: list[dict[str, Any]], *,
+    model: str, max_tokens: int, temperature: float, reasoning_effort: str,
+    tools: list[dict[str, Any]] | None,
+    sleep: Callable[[float], None],
+    retries: int = CHAT_RETRIES,
+    backoff: float = CHAT_RETRY_BACKOFF_SECONDS,
+) -> ChatResult:
+    """Send one chat request, retrying proxy-timeout statuses with backoff.
+
+    Retryable transport errors (RunPod proxy 522/524/528) are retried on the
+    same messages up to ``retries`` times; anything else, or exhaustion of the
+    retries, propagates to the caller's endpoint_unavailable handling.
+    """
+    for attempt in range(retries + 1):
+        try:
+            return transport.chat(
+                messages, model=model, max_tokens=max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, tools=tools,
+            )
+        except TransportError as exc:
+            if not getattr(exc, "retryable", False) or attempt == retries:
+                raise
+            delay = backoff * (attempt + 1)
+            _log(f"RETRYABLE TRANSPORT ERROR (HTTP {exc.status}); retry {attempt + 1}/{retries} in {delay:.0f}s")
+            sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def _message_chars(messages: list[dict[str, Any]]) -> int:
     return sum(len(str(message.get("content", ""))) for message in messages)
 
@@ -179,6 +349,11 @@ def run_live(
     temperature: float | None = None,
     reasoning_effort: str | None = None,
     compiler_runner: Runner | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_runner: Runner | None = None,
+    max_tool_rounds: int = MAX_TOOL_ROUNDS,
+    tool_round_max_tokens: int = TOOL_ROUND_MAX_TOKENS,
+    tool_round_reasoning_effort: str = TOOL_ROUND_REASONING_EFFORT,
     readiness_max_probes: int = 30,
     readiness_interval: float = 5,
     sleep: Callable[[float], None] = time.sleep,
@@ -231,6 +406,7 @@ def run_live(
 
     attempts: list[Attempt] = []
     repeated_counts: Counter[str] = Counter()
+    selected_tools = [deepcopy(item) for item in tools] if tools is not None else [deepcopy(LEAN_RUN_CODE_TOOL)]
     messages = _initial_messages(task)
     state = "response_budget_exhausted"
     observed: tuple[int, int] | None = None
@@ -253,15 +429,79 @@ def run_live(
             })
             state = "context_budget_exhausted"
             break
+        attempt_tool_calls: list[dict[str, Any]] = []
+        tool_round = 0
+        # Every chat here carries the tools (any response may open a tool
+        # round), so every chat uses the short proxy-safe round settings; a
+        # final no-tool completion at the task's full settings is available by
+        # passing tools=[] explicitly.
+        round_max_tokens = min(token_limit, tool_round_max_tokens)
+        round_effort = tool_round_reasoning_effort
         try:
             _log(
                 f"[{attempt_id}] REQUEST SENT to {selected_model}: {prompt_chars} chars, "
-                f"max_tokens {token_limit}, temperature {selected_temperature}, reasoning_effort {selected_effort}"
+                f"max_tokens {round_max_tokens}, temperature {selected_temperature}, reasoning_effort {round_effort}"
             )
-            response = transport.chat(
-                messages, model=selected_model, max_tokens=token_limit,
-                temperature=selected_temperature, reasoning_effort=selected_effort,
+            response = _chat_with_retry(
+                transport, messages, model=selected_model, max_tokens=round_max_tokens,
+                temperature=selected_temperature, reasoning_effort=round_effort,
+                tools=selected_tools, sleep=sleep,
             )
+            # Tool round-trip loop: executes lean_run_code and feeds results back
+            # until the model answers without tool calls.  Bounded by
+            # max_tool_rounds, never by task.response_budget.
+            tool_names = [item.get("function", {}).get("name", "") for item in selected_tools if isinstance(item, dict)]
+            while response.tool_calls and tool_round < max_tool_rounds:
+                tool_round += 1
+                sanitized_calls = []
+                for call in response.tool_calls:
+                    sanitized, _malformed = _sanitize_tool_call(call, tool_names)
+                    sanitized_calls.append(sanitized)
+                messages.append({
+                    "role": "assistant",
+                    "content": response.content,
+                    "tool_calls": sanitized_calls,
+                })
+                for call_index, (call, sanitized) in enumerate(zip(response.tool_calls, sanitized_calls), start=1):
+                    result_text = run_lean_code(
+                        _tool_arguments(call), task.project_root,
+                        f"{attempt_id}-{tool_round}-{call_index}",
+                        runner=tool_runner,
+                    )
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": sanitized["id"],
+                        "content": result_text,
+                    })
+                    attempt_tool_calls.append({
+                        "round": tool_round,
+                        "tool_call": deepcopy(call),
+                        "result": result_text,
+                    })
+                    _log(f"[{attempt_id}] TOOL ROUND {tool_round}: lean_run_code executed, result {len(result_text)} chars")
+                response = _chat_with_retry(
+                    transport, messages, model=selected_model, max_tokens=round_max_tokens,
+                    temperature=selected_temperature, reasoning_effort=round_effort,
+                    tools=selected_tools, sleep=sleep,
+                )
+            if response.tool_calls:
+                # Round cap reached while the model still wanted tools: give it
+                # one final no-tool completion at the task's full settings so a
+                # long final answer is not squeezed into a short tool round.
+                _log(f"[{attempt_id}] TOOL ROUND CAP {max_tool_rounds} reached; requesting final no-tool completion")
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Tool round limit reached. Stop calling lean_run_code and reply now with "
+                        "your final answer: the complete Lean fenced block and a short summary. "
+                        "State clearly if the proof did not compile."
+                    ),
+                })
+                response = _chat_with_retry(
+                    transport, messages, model=selected_model, max_tokens=token_limit,
+                    temperature=selected_temperature, reasoning_effort=selected_effort,
+                    tools=None, sleep=sleep,
+                )
         except TransportError as exc:
             _log(f"[{attempt_id}] TRANSPORT ERROR: {exc}" + (f" (HTTP {exc.status})" if exc.status else ""))
             decision = Decision(
@@ -278,6 +518,7 @@ def run_live(
                 router=decision.to_dict(), retry_number=retry_number, repeated_diagnostic_count=0,
                 semantic_review={"status": "not_performed"}, final_disposition="endpoint_unavailable",
                 finish_reason=None, model_latency_seconds=None, statement_fidelity={"status": "unknown", "reason": "no candidate"},
+                tool_calls=deepcopy(attempt_tool_calls), tool_rounds=tool_round,
             )
             save_attempt(attempt, output)
             attempts.append(attempt)
@@ -366,6 +607,7 @@ def run_live(
             candidate_index=selected_position if selected else None,
             statement_fidelity=fidelity.to_dict(),
             request_max_tokens=token_limit,
+            tool_calls=deepcopy(attempt_tool_calls), tool_rounds=tool_round,
         )
         save_attempt(attempt, output)
         attempts.append(attempt)

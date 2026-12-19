@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from dataclasses import replace
 from copy import deepcopy
+import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
-from leanstral_harness.live import run_live
+from leanstral_harness.live import MAX_TOOL_ROUNDS, run_live, run_lean_code
 from leanstral_harness.compiler import CompilationResult
 from leanstral_harness.diagnostics import Diagnostic, classify_diagnostic
 from leanstral_harness.extraction import extract_response
@@ -31,6 +32,14 @@ from leanstral_harness.transport import (
 REPO = Path(__file__).resolve().parents[3]
 FIXTURE = Path(__file__).with_name("fixtures") / "application_type_mismatch.txt"
 THEOREM = "theorem smoke (n : Nat) : n + 0 = n := by omega"
+
+
+def make_tool_call(call_id="call_1", code="example : True := by trivial"):
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "lean_run_code", "arguments": json.dumps({"code": code})},
+    }
 
 
 class FakeResponse:
@@ -65,14 +74,24 @@ class FakeTransport:
     def chat(
         self, messages: list[dict[str, Any]], *, model: str, max_tokens: int,
         temperature: float = 1.0, reasoning_effort: str = "high",
+        tools: list[dict[str, Any]] | None = None,
     ) -> ChatResult:
         self.chat_calls.append({
             "messages": deepcopy(messages), "model": model, "max_tokens": max_tokens,
             "temperature": temperature, "reasoning_effort": reasoning_effort,
+            "tools": deepcopy(tools),
         })
         value = self.responses.pop(0) if self.responses else TransportError("no fake response available")
         if isinstance(value, Exception):
             raise value
+        if isinstance(value, dict):
+            return ChatResult(
+                messages=deepcopy(messages), content=value.get("content", ""), model=model,
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                finish_reason="tool_calls" if value.get("tool_calls") else "stop",
+                latency_seconds=0.125,
+                tool_calls=deepcopy(value.get("tool_calls", [])),
+            )
         return ChatResult(
             messages=deepcopy(messages), content=value, model=model,
             usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
@@ -368,6 +387,274 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.decision(finish_reason="content_filter").classification, "malformed_extraction")
         truncated = self.decision(response="```lean\ntheorem incomplete")
         self.assertEqual(truncated.classification, "response_truncated")
+
+
+class ToolLoopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = REPO / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix="leanstral-tool-test-", dir=scratch)
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.output = self.root / "attempts"
+        self.task = Task(
+            task_id="smoke", intended_theorem=THEOREM, initial_prompt="Prove the smoke theorem.",
+            retry_budget=2, response_budget=3, project_root=self.root,
+        )
+
+    def records(self):
+        return [json.loads(path.read_text()) for path in sorted(self.output.glob("*.json")) if path.name != "run.json"]
+
+    def lean(self, source: str) -> str:
+        return f"```lean\n{source}\n```"
+
+    @staticmethod
+    def tool_call(call_id="call_1", code="example : True := by trivial"):
+        return make_tool_call(call_id, code)
+
+    def test_tools_attached_and_tool_results_round_trip(self) -> None:
+        transport = FakeTransport([
+            {"content": "", "tool_calls": [self.tool_call()]},
+            self.lean(THEOREM),
+        ])
+        result = run_live(self.task, transport, self.output, compiler_runner=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""))
+        self.assertEqual(len(transport.chat_calls), 2)
+        first, second = transport.chat_calls
+        self.assertEqual(len(first["tools"]), 1)
+        self.assertEqual(first["tools"][0]["function"]["name"], "lean_run_code")
+        assistant = [m for m in second["messages"] if m.get("role") == "assistant"]
+        tool = [m for m in second["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(assistant), 1)
+        self.assertEqual(assistant[0]["tool_calls"], [self.tool_call()])
+        self.assertEqual(len(tool), 1)
+        self.assertEqual(tool[0]["tool_call_id"], "call_1")
+        self.assertIn("exit status: 0", tool[0]["content"])
+        self.assertEqual(len(result.attempts), 1)
+        record = self.records()[0]
+        self.assertEqual(record["tool_rounds"], 1)
+        self.assertEqual(record["tool_calls"][0]["tool_call"], self.tool_call())
+        self.assertEqual(record["tool_calls"][0]["result"], tool[0]["content"])
+
+    def test_tool_rounds_do_not_consume_response_budget(self) -> None:
+        responses = [{"content": "", "tool_calls": [self.tool_call(str(i))]} for i in range(3)]
+        transport = FakeTransport(responses + [self.lean(THEOREM)])
+        result = run_live(
+            self.task, transport, self.output, compiler_runner=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        self.assertEqual(len(transport.chat_calls), 4)
+        self.assertEqual(len(result.attempts), 1)
+        self.assertEqual(len(result.decisions), 1)
+
+    def test_tool_round_cap_is_enforced(self) -> None:
+        responses = [{"content": "", "tool_calls": [self.tool_call(str(i))]} for i in range(10)]
+        transport = FakeTransport(responses)
+        result = run_live(
+            replace(self.task, response_budget=1), transport, self.output, max_tool_rounds=2,
+            compiler_runner=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        self.assertEqual(len(transport.chat_calls), 4)
+        self.assertEqual(len(result.attempts), 1)
+        self.assertEqual(result.attempts[0].tool_rounds, 2)
+
+    def test_lean_run_code_writes_snippet_and_uses_lake(self) -> None:
+        calls = []
+
+        def runner(command, **kwargs):
+            calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, 1, "", "some error\n")
+
+        result = run_lean_code({"code": "example : 1 + 1 = 2 := by omega"}, self.root, "abc-1", runner=runner)
+        self.assertEqual(len(calls), 1)
+        command, kwargs = calls[0]
+        self.assertEqual(command[:3], ["lake", "env", "lean"])
+        self.assertEqual(kwargs["cwd"], str(self.root))
+        snippet = self.root / ".tmp" / "leanstral-tool" / "abc-1.lean"
+        self.assertEqual(snippet.read_text(), "example : 1 + 1 = 2 := by omega")
+        self.assertEqual(command[3], str(snippet))
+        self.assertIn("[exit status: 1]", result)
+        self.assertIn("some error", result)
+
+    def test_lean_run_code_file_path_and_errors(self) -> None:
+        existing = self.root / "Existing.lean"
+        existing.write_text("example : True := by trivial\n")
+        calls = []
+
+        def runner(command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "ok\n", "")
+
+        result = run_lean_code({"file_path": str(existing)}, self.root, "abc-2", runner=runner)
+        self.assertEqual(calls, [["lake", "env", "lean", str(existing)]])
+        self.assertIn("[exit status: 0]", result)
+        missing = run_lean_code({"file_path": str(self.root / "Missing.lean")}, self.root, "abc-3", runner=runner)
+        self.assertIn("file_path does not exist", missing)
+        bad = run_lean_code({}, self.root, "abc-4", runner=runner)
+        self.assertIn("provide either 'code' or 'file_path'", bad)
+        self.assertEqual(calls.__len__(), 1)
+
+    def test_lean_run_code_truncates_long_results(self) -> None:
+        runner = lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "x" * 20000, "")
+        result = run_lean_code({"code": "example : True := by trivial"}, self.root, "abc-5", runner=runner)
+        self.assertLess(len(result), 9000)
+        self.assertIn("truncated", result)
+
+
+class ProxyTimeoutTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = REPO / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix="leanstral-retry-test-", dir=scratch)
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.output = self.root / "attempts"
+        self.task = Task(
+            task_id="smoke", intended_theorem=THEOREM, initial_prompt="Prove the smoke theorem.",
+            retry_budget=2, response_budget=2, project_root=self.root, max_tokens=24576,
+        )
+
+    def records(self):
+        return [json.loads(path.read_text()) for path in sorted(self.output.glob("*.json")) if path.name != "run.json"]
+
+    def lean(self, source: str) -> str:
+        return f"```lean\n{source}\n```"
+
+    def test_52x_status_is_flagged_retryable(self) -> None:
+        self.assertTrue(TransportError("proxy timeout", status=524).retryable)
+        self.assertTrue(TransportError("proxy timeout", status=522).retryable)
+        self.assertTrue(TransportError("proxy timeout", status=528).retryable)
+        self.assertFalse(TransportError("bad request", status=500).retryable)
+        self.assertFalse(TransportError("bad request", status=400).retryable)
+
+    def test_http_transport_marks_524_retryable(self) -> None:
+        def opener(request, timeout):
+            raise HTTPError(request.full_url, 524, "origin timeout", {}, io.BytesIO(b""))
+
+        transport = HttpTransport(EndpointConfig("https://unit.invalid", "k"), opener=opener)
+        with self.assertRaises(TransportError) as caught:
+            transport.models()
+        self.assertEqual(caught.exception.status, 524)
+        self.assertTrue(caught.exception.retryable)
+
+    def test_proxy_timeout_is_retried_same_messages(self) -> None:
+        class FlakyTransport:
+            def __init__(self):
+                self.chat_calls = []
+                self.models_calls = 0
+
+            def models(self):
+                self.models_calls += 1
+                return {"data": [{"id": "leanstral"}]}
+
+            def chat(self, messages, **kwargs):
+                self.chat_calls.append(deepcopy(messages))
+                if len(self.chat_calls) <= 2:
+                    raise TransportError("model endpoint returned HTTP 524", status=524)
+                return ChatResult(
+                    messages=deepcopy(messages), content=f"```lean\n{THEOREM}\n```", model="leanstral",
+                    usage={"prompt_tokens": 10}, finish_reason="stop", latency_seconds=0.1,
+                )
+
+        transport = FlakyTransport()
+        sleeps = []
+        result = run_live(self.task, transport, self.output, compiler_runner=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""), sleep=sleeps.append)
+        self.assertEqual(len(transport.chat_calls), 3)
+        self.assertEqual(sleeps, [5.0, 10.0])
+        self.assertEqual(transport.chat_calls[1], transport.chat_calls[0])
+        self.assertEqual(len(result.attempts), 1)
+        self.assertEqual(result.state, "semantic_review_pending")
+
+    def test_proxy_timeout_exhaustion_is_endpoint_unavailable(self) -> None:
+        class Always524:
+            def __init__(self):
+                self.chat_calls = 0
+                self.models_calls = 0
+
+            def models(self):
+                self.models_calls += 1
+                return {"data": [{"id": "leanstral"}]}
+
+            def chat(self, messages, **kwargs):
+                self.chat_calls += 1
+                raise TransportError("model endpoint returned HTTP 524", status=524)
+
+        transport = Always524()
+        result = run_live(self.task, transport, self.output, sleep=lambda _s: None)
+        self.assertEqual(transport.chat_calls, 4)
+        self.assertEqual(result.state, "endpoint_unavailable")
+
+    def tool_call(self, call_id="call_1", code="example : True := by trivial"):
+        return make_tool_call(call_id, code)
+
+    def test_non_retryable_error_is_not_retried(self) -> None:
+        class Always500:
+            def __init__(self):
+                self.chat_calls = 0
+                self.models_calls = 0
+
+            def models(self):
+                self.models_calls += 1
+                return {"data": [{"id": "leanstral"}]}
+
+            def chat(self, messages, **kwargs):
+                self.chat_calls += 1
+                raise TransportError("model endpoint returned HTTP 500", status=500)
+
+        transport = Always500()
+        result = run_live(self.task, transport, self.output, sleep=lambda _s: None)
+        self.assertEqual(transport.chat_calls, 1)
+        self.assertEqual(result.state, "endpoint_unavailable")
+
+    def test_tool_round_chats_use_short_round_settings(self) -> None:
+        transport = FakeTransport([self.lean(THEOREM)])
+        run_live(
+            self.task, transport, self.output,
+            compiler_runner=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        self.assertEqual(transport.chat_calls[0]["max_tokens"], 8192)
+        self.assertEqual(transport.chat_calls[0]["reasoning_effort"], "none")
+        self.assertEqual(len(transport.chat_calls[0]["tools"]), 1)
+
+
+    def test_malformed_tool_call_is_sanitized_in_history_but_logged_raw(self) -> None:
+        malformed = {
+            "id": "9nE3x3zAe",
+            "type": "function",
+            "function": {
+                "name": "import Mathlib; #check R} <| tool_call_end | tool_call_id=\"lean_run_code\"",
+                "arguments": "{\"code\": \"import Mathlib\\n#check R\"}\"} <| tool_calls_section_end",
+            },
+        }
+        transport = FakeTransport([
+            {"content": "", "tool_calls": [malformed]},
+            self.lean(THEOREM),
+        ])
+        result = run_live(self.task, transport, self.output, compiler_runner=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""))
+        second = transport.chat_calls[1]
+        assistant = [m for m in second["messages"] if m.get("role") == "assistant"][0]
+        sent_call = assistant["tool_calls"][0]
+        self.assertEqual(sent_call["function"]["name"], "lean_run_code")
+        json.loads(sent_call["function"]["arguments"])
+        record = self.records()[0]
+        self.assertEqual(record["tool_calls"][0]["tool_call"], malformed)
+        self.assertIn("arguments must be a JSON object", record["tool_calls"][0]["result"])
+        self.assertEqual(result.attempts[0].tool_rounds, 1)
+
+    def test_tool_round_cap_triggers_final_no_tool_completion(self) -> None:
+        responses = [{"content": "", "tool_calls": [self.tool_call(str(i))]} for i in range(5)]
+        transport = FakeTransport(responses + [self.lean(THEOREM)])
+        result = run_live(
+            replace(self.task, response_budget=1, max_tokens=24576), transport, self.output,
+            max_tool_rounds=2,
+            compiler_runner=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        self.assertEqual(len(transport.chat_calls), 4)
+        final = transport.chat_calls[-1]
+        self.assertIsNone(final["tools"])
+        self.assertEqual(final["max_tokens"], 24576)
+        self.assertEqual(final["reasoning_effort"], "high")
+        self.assertEqual(final["messages"][-1]["role"], "user")
+        self.assertIn("Tool round limit reached", final["messages"][-1]["content"])
+        self.assertEqual(len(result.attempts), 1)
 
 
 if __name__ == "__main__":
